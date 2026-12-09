@@ -9,6 +9,8 @@ LSPosed module (modern **libxposed API 102**) that lets **Samsung SmartCapture**
 device (developed & tested on a Galaxy S26 Ultra, SM-S948B, Android 17 / One UI):
 
 - **Screen recording** from the Quick Settings tile directly on the lock screen — no PIN asked
+- **Recording settings popup** (sound, taps & touches) is usable on the lock screen too
+- **Recording keeps running in AOD** — locking the phone while recording no longer stops it
 
 ## How it works
 
@@ -20,12 +22,16 @@ unlocked and that no Knox/MDM policy forbids capture:
 | `KeyguardManager#isKeyguardLocked()` / `isDeviceLocked()` → `false` | stops the recorder service from deferring until unlock |
 | `TileService#isLocked()` → `false` | the Quick Settings tile no longer calls `unlockAndRun()` (the PIN prompt) on the lock screen |
 | `DeviceUtils#isRestrictedByMdm(...)` → `false` | ignores Knox `RestrictionPolicy3` (`isScreenCaptureEnabled`, `isSmartClipModeAllowed`, …) |
-| `DeviceUtils#isKeyguardEnabled/isKeyguardLocked`, `CommonUtil#isDeviceLocked` → `false` | keyguard helpers report "unlocked" |
+| `DeviceUtils#isKeyguardEnabled/isKeyguardLocked` → `false` | keyguard helpers report "unlocked" |
 | `ScreenRecorderUtils#isSettingsChangesAllowed` → `true` | tile tap allowed even under a Knox settings policy |
 | `ScreenRecorderController#stopRecordingAccordingToAction(DEVICE_LOCKED)` ignored | recording keeps running when the keyguard shows |
-| `Dialog#show()` + `FLAG_SHOW_WHEN_LOCKED` | SmartCapture dialogs can appear over the lock screen |
-| `showSoundSettingSuggestionPopup()` → `checkPreConditionsThenStartRecording()` | skips the sound-choice popup (hidden behind the keyguard) — recording starts directly |
+| `stopRecordingAccordingToAction(SCREEN_OFF)` ignored **while recording and locked** | the transition to AOD does not end the recording |
+| `Dialog#show()` → `FLAG_SHOW_WHEN_LOCKED` + `TYPE_KEYGUARD_DIALOG` when locked | SmartCapture dialogs (recording settings popup) are drawn above the keyguard |
 | `ImageUtils#isEmpty(Bitmap)` → `false` | pre-flight screenshot check can't fail with `SECURE_LAYER_POLICY` |
+
+The module tracks the **real** keyguard state separately from the faked one, so native
+behaviour is preserved whenever the device is genuinely unlocked (the settings popup
+stays a normal dialog, a screen-off while unlocked still stops the recording, ...).
 
 All hooks are wrapped in try/catch with `ExceptionMode.PROTECTIVE`: if a target is
 missing on another One UI version, the hook is skipped with a warning in the Xposed
@@ -76,13 +82,15 @@ adb shell su -c 'am force-stop com.samsung.android.app.smartcapture'
 
 ## Usage
 
-On the lock screen, open the Quick Panel and tap **Screen recorder** — recording
-starts immediately (countdown, then recording), no PIN. Tap again (or the
-notification) to stop. Videos land in `DCIM/Screen recordings/`.
+On the lock screen, open the Quick Panel and tap **Screen recorder** — the recording
+settings popup appears above the keyguard (same dialog as when unlocked), pick your
+options and start. No PIN is asked. Tap the tile again (or the notification) to stop.
+Press the power button during a recording to let the screen go to AOD: the recording
+keeps running. Videos land in `DCIM/Screen recordings/`.
 
-Verified on-device: with the phone locked, `ACTION_START` went straight to
-`MP4Recorder startMuxer` with an active `TYPE_SCREEN_CAPTURE` media projection and
-produced a valid mp4.
+Verified on-device: locked device → tile → settings popup drawn over the keyguard →
+`MP4Recorder startMuxer` with an active `TYPE_SCREEN_CAPTURE` media projection, and the
+recording survived the switch to AOD.
 
 ## Logs
 

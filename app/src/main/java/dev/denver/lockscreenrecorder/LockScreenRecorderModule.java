@@ -1,5 +1,7 @@
 package dev.denver.lockscreenrecorder;
 
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.util.Log;
 
 import java.lang.reflect.Method;
@@ -10,21 +12,29 @@ import io.github.libxposed.api.XposedModuleInterface;
 
 /**
  * LSPosed module (libxposed API 102) that lets Samsung SmartCapture
- * (com.samsung.android.app.smartcapture) work on the lock screen:
- * screen recording from the Quick Settings tile without a PIN prompt,
- * and AI select without the "blocked by security policy" toast.
+ * (com.samsung.android.app.smartcapture) work on the lock screen: screen recording
+ * from the Quick Settings tile without a PIN prompt, and a recording that survives
+ * the transition to AOD.
  *
- * Strategy: inside the SmartCapture process only, pretend the keyguard is
- * inactive and that no Knox/MDM policy forbids screen capture.
+ * Strategy: inside the SmartCapture process only, pretend the keyguard is inactive
+ * and that no Knox/MDM policy forbids screen capture. Native behaviour is kept when
+ * the device is really unlocked, so the stock popups and flows stay untouched.
  */
 public class LockScreenRecorderModule extends XposedModule {
 
     private static final String TAG = "LockscreenRecorder";
     private static final String SMARTCAPTURE_PKG = "com.samsung.android.app.smartcapture";
     private static final int FLAG_SHOW_WHEN_LOCKED = 0x00000080;
+    private static final int TYPE_KEYGUARD_DIALOG = 2009;
 
     private static final XposedInterface.Hooker RETURN_FALSE = chain -> Boolean.FALSE;
     private static final XposedInterface.Hooker RETURN_TRUE = chain -> Boolean.TRUE;
+
+    /** When set on the calling thread, keyguard hooks return the real framework value. */
+    private static final ThreadLocal<Boolean> REAL_QUERY = new ThreadLocal<>();
+
+    /** Last real keyguard state observed, used when no context is available. */
+    private static volatile boolean sRealLocked;
 
     @Override
     public void onModuleLoaded(XposedModuleInterface.ModuleLoadedParam param) {
@@ -41,48 +51,122 @@ public class LockScreenRecorderModule extends XposedModule {
         ClassLoader cl = param.getClassLoader();
         log(Log.INFO, TAG, "Hooking SmartCapture (pkg=" + param.getPackageName() + ")");
 
-        // Framework: keyguard always reports "inactive" in this process.
-        // isKeyguardLocked() gates AI-select validation and defers screen recording;
-        // isDeviceLocked() feeds DeviceUtils.isKeyguardEnabled().
-        try {
-            Class<?> keyguardManager = Class.forName("android.app.KeyguardManager", false, cl);
-            hookBoolean(keyguardManager, "isKeyguardLocked", RETURN_FALSE);
-            hookBoolean(keyguardManager, "isDeviceLocked", RETURN_FALSE);
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook KeyguardManager", t);
-        }
-
-        // Framework: the QS tile must not ask for the PIN on the lock screen.
-        // RecordScreenTile.onClick(): isLocked() ? unlockAndRun(...) : startRecording
-        try {
-            Class<?> tileService = Class.forName("android.service.quicksettings.TileService", false, cl);
-            hookBoolean(tileService, "isLocked", RETURN_FALSE);
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook TileService", t);
-        }
+        hookKeyguardManager(cl);
+        hookTileService(cl);
 
         // SmartCapture utils: Knox/MDM policy queries + keyguard helpers.
         hookClass(cl, "com.samsung.android.app.smartcapture.baseutil.device.DeviceUtils", RETURN_FALSE,
                 "isRestrictedByMdm", "isKeyguardEnabled", "isKeyguardLocked");
-        hookClass(cl, "com.samsung.android.app.smartcapture.aiassist.util.CommonUtil", RETURN_FALSE,
-                "isDeviceLocked");
         hookClass(cl, "com.samsung.android.app.smartcapture.screenrecorder.util.ScreenRecorderUtils", RETURN_TRUE,
                 "isSettingsChangesAllowed");
 
-        // Don't stop recording when the keyguard shows (RecordingStopReason.DEVICE_LOCKED).
-        hookIgnoreDeviceLockedStop(cl);
-
-        // Let SmartCapture dialogs appear over the lock screen.
+        hookRecordingStopReasons(cl);
         hookDialogShowWhenLocked(cl);
-
-        // Skip the sound-choice popup (hidden behind the keyguard): start directly.
-        hookSkipSoundPopup(cl);
 
         // The pre-flight screenshot check must not fail on the lock screen (SECURE_LAYER_POLICY).
         hookClass(cl, "com.samsung.android.app.smartcapture.baseutil.image.ImageUtils", RETURN_FALSE,
                 "isEmpty");
 
         log(Log.INFO, TAG, "Hooks installed for " + param.getPackageName());
+    }
+
+    /**
+     * Framework keyguard: reports "inactive" to SmartCapture, but remembers the real
+     * state and lets the module read it back through REAL_QUERY.
+     */
+    private void hookKeyguardManager(ClassLoader cl) {
+        try {
+            Class<?> keyguardManager = Class.forName("android.app.KeyguardManager", false, cl);
+            int count = 0;
+            for (Method m : keyguardManager.getDeclaredMethods()) {
+                if (m.getReturnType() != boolean.class) {
+                    continue;
+                }
+                boolean tracksRealState = "isKeyguardLocked".equals(m.getName());
+                if (!tracksRealState && !"isDeviceLocked".equals(m.getName())) {
+                    continue;
+                }
+                try {
+                    m.setAccessible(true);
+                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object real = chain.proceed();
+                                if (tracksRealState) {
+                                    sRealLocked = Boolean.TRUE.equals(real);
+                                    if (Boolean.TRUE.equals(REAL_QUERY.get())) {
+                                        return real;
+                                    }
+                                }
+                                return Boolean.FALSE;
+                            });
+                    count++;
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "Cannot hook KeyguardManager#" + m.getName() + ": " + t);
+                }
+            }
+            log(Log.INFO, TAG, "OK: KeyguardManager keyguard/device-locked hooks (" + count + " method(s))");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook KeyguardManager", t);
+        }
+    }
+
+    /** The QS tile must not ask for the PIN on the lock screen. */
+    private void hookTileService(ClassLoader cl) {
+        try {
+            Class<?> tileService = Class.forName("android.service.quicksettings.TileService", false, cl);
+            hookBoolean(tileService, "isLocked", RETURN_FALSE);
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook TileService", t);
+        }
+    }
+
+    /** Reads the genuine keyguard state, bypassing this module's own faking. */
+    private boolean isReallyLocked() {
+        try {
+            Context app = currentApplication();
+            if (app != null) {
+                KeyguardManager km = (KeyguardManager) app.getSystemService(Context.KEYGUARD_SERVICE);
+                if (km != null) {
+                    REAL_QUERY.set(Boolean.TRUE);
+                    try {
+                        return km.isKeyguardLocked();
+                    } finally {
+                        REAL_QUERY.remove();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "Real keyguard query failed: " + t);
+        }
+        return sRealLocked;
+    }
+
+    private static Context currentApplication() {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Method current = activityThread.getMethod("currentApplication");
+            return (Context) current.invoke(null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** True while a screen recording is actually running in this controller. */
+    private static boolean isRecording(Object controller) {
+        try {
+            java.lang.reflect.Field field = controller.getClass().getDeclaredField("mIsRecording");
+            field.setAccessible(true);
+            return Boolean.TRUE.equals(field.get(controller));
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method status = controller.getClass().getDeclaredMethod("getRecorderStatus");
+            status.setAccessible(true);
+            Object value = status.invoke(controller);
+            return value instanceof Integer && (Integer) value == 1;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void hookClass(ClassLoader cl, String className, XposedInterface.Hooker hooker, String... methodNames) {
@@ -120,7 +204,11 @@ public class LockScreenRecorderModule extends XposedModule {
         }
     }
 
-    /** Dialog.show(): add FLAG_SHOW_WHEN_LOCKED before showing. */
+    /**
+     * Dialog.show(): app-overlay dialogs are drawn below the keyguard shade, so while the
+     * device is locked the window is promoted to TYPE_KEYGUARD_DIALOG (the type the system
+     * actually shows above the keyguard). Unlocked dialogs keep their native type.
+     */
     private void hookDialogShowWhenLocked(ClassLoader cl) {
         try {
             Class<?> dialogClass = Class.forName("android.app.Dialog", false, cl);
@@ -139,8 +227,15 @@ public class LockScreenRecorderModule extends XposedModule {
                                     if (window != null) {
                                         window.getClass().getMethod("addFlags", int.class)
                                                 .invoke(window, FLAG_SHOW_WHEN_LOCKED);
+                                        if (isReallyLocked()) {
+                                            window.getClass().getMethod("setType", int.class)
+                                                    .invoke(window, TYPE_KEYGUARD_DIALOG);
+                                            log(Log.INFO, TAG,
+                                                    "Locked: dialog promoted to TYPE_KEYGUARD_DIALOG");
+                                        }
                                     }
-                                } catch (Throwable ignored) {
+                                } catch (Throwable t) {
+                                    log(Log.WARN, TAG, "Cannot lift dialog over the keyguard: " + t);
                                 }
                                 return chain.proceed();
                             });
@@ -155,8 +250,11 @@ public class LockScreenRecorderModule extends XposedModule {
         }
     }
 
-    /** stopRecordingAccordingToAction(DEVICE_LOCKED): ignored, recording keeps running on the lock screen. */
-    private void hookIgnoreDeviceLockedStop(ClassLoader cl) {
+    /**
+     * stopRecordingAccordingToAction(...): on the lock screen the recording must survive
+     * the transition to AOD (SCREEN_OFF) and the keyguard showing (DEVICE_LOCKED).
+     */
+    private void hookRecordingStopReasons(ClassLoader cl) {
         try {
             Class<?> ctrl = Class.forName(
                     "com.samsung.android.app.smartcapture.screenrecorder.ScreenRecorderController", false, cl);
@@ -170,11 +268,18 @@ public class LockScreenRecorderModule extends XposedModule {
                     hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                             .intercept((XposedInterface.Hooker) chain -> {
                                 Object reason = chain.getArg(0);
-                                if (reason instanceof Enum && "DEVICE_LOCKED".equals(((Enum<?>) reason).name())) {
-                                    log(Log.INFO, TAG, "DEVICE_LOCKED stop ignored (recording on lock screen)");
-                                    return null;
+                                if (!(reason instanceof Enum)) {
+                                    return chain.proceed();
                                 }
-                                return chain.proceed();
+                                String name = ((Enum<?>) reason).name();
+                                boolean ignore = "DEVICE_LOCKED".equals(name)
+                                        || ("SCREEN_OFF".equals(name) && isReallyLocked()
+                                                && isRecording(chain.getThisObject()));
+                                if (!ignore) {
+                                    return chain.proceed();
+                                }
+                                log(Log.INFO, TAG, "Ignoring stop(" + name + ") on the lock screen");
+                                return null;
                             });
                     count++;
                 } catch (Throwable t) {
@@ -182,52 +287,12 @@ public class LockScreenRecorderModule extends XposedModule {
                 }
             }
             if (count > 0) {
-                log(Log.INFO, TAG, "OK: stopRecordingAccordingToAction -> DEVICE_LOCKED ignored");
+                log(Log.INFO, TAG, "OK: stopRecordingAccordingToAction -> lock screen stops ignored");
             } else {
                 log(Log.WARN, TAG, "stopRecordingAccordingToAction not found");
             }
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook DEVICE_LOCKED stop", t);
-        }
-    }
-
-    /** showSoundSettingSuggestionPopup(): replaced by checkPreConditionsThenStartRecording(). */
-    private void hookSkipSoundPopup(ClassLoader cl) {
-        try {
-            Class<?> ctrl = Class.forName(
-                    "com.samsung.android.app.smartcapture.screenrecorder.ScreenRecorderController", false, cl);
-            int count = 0;
-            for (Method m : ctrl.getDeclaredMethods()) {
-                if (!m.getName().equals("showSoundSettingSuggestionPopup") || m.getParameterCount() != 0) {
-                    continue;
-                }
-                try {
-                    m.setAccessible(true);
-                    hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                            .intercept((XposedInterface.Hooker) chain -> {
-                                log(Log.INFO, TAG, "Sound popup skipped -> starting recording directly");
-                                try {
-                                    Method start = chain.getThisObject().getClass()
-                                            .getDeclaredMethod("checkPreConditionsThenStartRecording");
-                                    start.setAccessible(true);
-                                    start.invoke(chain.getThisObject());
-                                } catch (Throwable t) {
-                                    log(Log.ERROR, TAG, "checkPreConditionsThenStartRecording failed", t);
-                                }
-                                return null;
-                            });
-                    count++;
-                } catch (Throwable t) {
-                    log(Log.WARN, TAG, "Cannot hook showSoundSettingSuggestionPopup: " + t);
-                }
-            }
-            if (count > 0) {
-                log(Log.INFO, TAG, "OK: showSoundSettingSuggestionPopup -> direct start");
-            } else {
-                log(Log.WARN, TAG, "showSoundSettingSuggestionPopup not found");
-            }
-        } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Failed to hook sound popup", t);
+            log(Log.ERROR, TAG, "Failed to hook stopRecordingAccordingToAction", t);
         }
     }
 }
